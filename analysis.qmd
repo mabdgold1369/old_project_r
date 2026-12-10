@@ -1,0 +1,485 @@
+---
+title: "On Digital Divide In England And Structural Predictors: An R Version"
+author: "Muhammad Abdurrahman"
+date: 10 December 2026
+bibliography: references.bib
+format:
+  html:
+    toc: true
+    toc-depth: 3
+---
+### Context
+Once upon a time, a team involving myself created an analysis on digital inequalities in England. The analysis involved and revolved around a combined dataset that was constructed from the Longitudinal Next Steps (LSYPE) datasets. Additionally, some other datasets like *mobile4g.xlsx* (Ofcom) were used during preprocessing but dropped in the final data analysis of mulitvariable regression models due to exact collinearity, a consequence of it having been observed at the regional level and therefore unsubstantive in deriving new information. 
+
+The research questions on hand for that paper were as follows:
+- How does digital exclusion affect qualification attainment across English regions?
+
+- Which factors are the strongest predictors of digital exclusion?
+
+- To what extent does parental education mediate the effects of digital exclusion on qualification attainment?
+
+This report will not be a comprehensive re-enactment of the original report. It will instead highlight key parts of the analysis itself, in R code as opposed to the original Python. Due to this, it should be noted that contextual information may be missing.
+
+### Methodology
+This study analyses data from the Longitudinal Study of Young People in England (LSYPE), which tracks a cohort of individuals born in 1989-1990. The analysis focuses on the relationship between digital exclusion, parental education, and qualification attainment till age 32. The dataset was preprocessed to remove missing values and filter out regions outside of England. Key variables were standardized for analysis. It links data from Wave 1, Wave 8 and Wave 9 via the unique identifier 'NSID'. The analysis employs statistical methods including ANOVA, ordinal logistic regression, binary logistic regression, and mediation analysis to explore the research questions. 
+
+A thorough analysis as mentioned previously cannot be conducted due to the limited context provided in this report. However, this much can be said: external data such as from Ofcom's Connected Nations report was likely used to derive the variable 'mobile_4G_indoor_pct' as well as 'W8DINCB' (the latter being a measure of household income at Wave 8). The variable 'imd_score_2004' is likely derived from the Index of Multiple Deprivation (IMD) 2004, which is a measure of area-level deprivation in England. The variable 'imd_decile_2019' is likely derived from the IMD 2019, which is a more recent measure of area-level deprivation in England. No definitive claims can be made without the original merging code, which this directory does not contain. 
+
+The filtering of regions to complete cases resulted in a final dataset of 8 English regions, with a sample of n = 2,754 approximately. The final dataset was saved as 'final_dataset.xlsx' and is used for the subsequent analyses.
+### Modelling
+```{r}
+#| label: "Models"
+#| echo: true
+library(MASS)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+analysis_df <- read_excel("final_dataset.xlsx") |>
+  drop_na() |>
+  filter(!Region %in% c("Northern Ireland", "Scotland", "Wales")) |>
+  mutate(
+    no_internet = as.integer(W1condur6MP == 2),
+    qualification_level = ordered(as.integer(qualification_level)),
+    ethnicity = relevel(factor(ethnicity), ref = "1"),
+    Region = relevel(factor(Region), ref = "East Midlands"),
+    social_class = relevel(factor(social_class), ref = "1")
+  )
+
+# Standardise
+to_scale <- c(
+  "parent_education",
+  "mobile_4G_indoor_pct",
+  "imd_score_2004",
+  "imd_decile_2019",
+  "W8DINCB"
+)
+
+analysis_df <- analysis_df |>
+  mutate(across(all_of(to_scale), ~ as.numeric(scale(.x))))
+
+# RQ1
+regional_summary <- analysis_df |>
+  mutate(qual_num = as.numeric(as.character(qualification_level))) |>
+  group_by(Region) |>
+  summarise(
+    n = n(),
+    no_internet_rate = mean(no_internet) * 100,
+    mean_qualification = mean(qual_num),
+    median_qualification = median(qual_num)
+  ) |>
+  arrange(desc(no_internet_rate))
+
+print(regional_summary)
+
+# ANOVA
+anova_res <- aov(
+  as.numeric(as.character(qualification_level)) ~ Region,
+  data = analysis_df
+)
+print(summary(anova_res))
+print(cor.test(
+  regional_summary$no_internet_rate,
+  regional_summary$mean_qualification
+))
+
+# RQ2 - Part 1 (Ordinal Logistic Regression)
+ord_model <- polr(
+  qualification_level ~ no_internet +
+    parent_education +
+    imd_score_2004 +
+    imd_decile_2019 +
+    W8DINCB +
+    ethnicity +
+    Region +
+    social_class,
+  data = analysis_df,
+  Hess = TRUE
+)
+
+ord_coefs <- coef(summary(ord_model))
+p_vals <- 2 * pnorm(abs(ord_coefs[, "t value"]), lower.tail = FALSE)
+
+ord_results <- data.frame(
+  term = rownames(ord_coefs),
+  coef = ord_coefs[, "Value"],
+  std_err = ord_coefs[, "Std. Error"],
+  odds_ratio = exp(ord_coefs[, "Value"]),
+  p_value = p_vals
+) |>
+  filter(!grepl("\\|", term)) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+print(ord_results, row.names = FALSE)
+
+# RQ2 - Part 2 (Binary Logistic Regression)
+logit_model <- glm(
+  no_internet ~ parent_education +
+    imd_score_2004 +
+    imd_decile_2019 +
+    W8DINCB +
+    ethnicity +
+    Region +
+    social_class,
+  data = analysis_df,
+  family = binomial(link = "logit")
+)
+
+logit_coefs <- coef(summary(logit_model))
+logit_results <- data.frame(
+  term = rownames(logit_coefs),
+  OR = exp(logit_coefs[, "Estimate"]),
+  p_value = logit_coefs[, "Pr(>|z|)"]
+) |>
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+print(logit_results, row.names = FALSE)
+
+# RQ3 (Mediation & Sobel Test)
+med_df <- analysis_df |>
+  mutate(qual_num = as.numeric(as.character(qualification_level)))
+
+model_c <- lm(qual_num ~ no_internet, data = med_df)
+model_a <- lm(parent_education ~ no_internet, data = med_df)
+model_bc <- lm(qual_num ~ no_internet + parent_education, data = med_df)
+
+a <- coef(model_a)["no_internet"]
+b <- coef(model_bc)["parent_education"]
+c_tot <- coef(model_c)["no_internet"]
+c_dir <- coef(model_bc)["no_internet"]
+
+sa <- summary(model_a)$coefficients["no_internet", "Std. Error"]
+sb <- summary(model_bc)$coefficients["parent_education", "Std. Error"]
+
+indirect <- a * b
+prop_mediated <- (indirect / c_tot) * 100
+sobel_z <- indirect / sqrt(b^2 * sa^2 + a^2 * sb^2)
+sobel_p <- 2 * pnorm(abs(sobel_z), lower.tail = FALSE)
+
+cat(sprintf(
+  "\nIndirect effect: %.4f | Sobel z: %.4f (p = %.4f) | Mediated: %.1f%%\n",
+  indirect,
+  sobel_z,
+  sobel_p,
+  prop_mediated
+))
+```
+
+```{r}
+#| label: "Plots"
+#| echo: false
+# Plot 1: Regional Bubble Scatter (rq1_regional.png)
+library(ggplot2)
+library(dplyr)
+
+# Compute cor_res directly from regional_summary so it is in scope
+cor_res <- cor.test(
+  regional_summary$no_internet_rate,
+  regional_summary$mean_qualification
+)
+
+# 1. REGIONAL BUBBLE SCATTER (rq1_regional.png) ----------------------------
+p1 <- ggplot(
+  regional_summary,
+  aes(x = no_internet_rate, y = mean_qualification)
+) +
+  geom_smooth(
+    method = "lm",
+    se = FALSE,
+    linetype = "dashed",
+    color = "#1F2937"
+  ) +
+  geom_point(
+    aes(size = n, fill = mean_qualification),
+    shape = 21,
+    color = "#1F2937",
+    stroke = 1.2,
+    alpha = 0.8
+  ) +
+  geom_text(
+    aes(label = Region),
+    vjust = -1.2,
+    size = 3.5,
+    fontface = "bold",
+    color = "#1F2937"
+  ) +
+  scale_fill_distiller(palette = "RdYlGn", direction = 1, guide = "none") +
+  scale_size_continuous(range = c(5, 16), guide = "none") +
+  labs(
+    title = "Digital Exclusion vs Qualification Attainment Across English Regions",
+    subtitle = sprintf(
+      "Bubble size = sample size per region (r = %.2f, p = %.2f)",
+      unname(cor_res$estimate),
+      cor_res$p.value
+    ),
+    x = "Digital Exclusion Rate (% no internet at age 13)",
+    y = "Mean Qualification Level (RQF 0-8)"
+  ) +
+  theme_minimal(base_size = 12)
+
+ggsave("rq1_regional.png", p1, width = 9, height = 6, dpi = 300, bg = "white")
+
+# 2. ORDINAL REGRESSION FOREST PLOT (rq2_forest.png) ----------------------
+label_map <- c(
+  "no_internet" = "No internet (age 13)",
+  "parent_education" = "Parent education",
+  "imd_score_2004" = "IMD score (childhood)",
+  "ethnicity2" = "Mixed ethnicity",
+  "ethnicity3" = "Indian",
+  "ethnicity4" = "Pakistani/Bangladeshi",
+  "ethnicity5" = "Black",
+  "ethnicity6" = "Other ethnicity",
+  "RegionSouth East" = "South East",
+  "RegionSouth West" = "South West",
+  "social_class2" = "Intermediate class",
+  "social_class3" = "Small employers",
+  "social_class4" = "Lower supervisory",
+  "social_class5" = "Semi-routine/routine"
+)
+
+forest_df <- ord_results |>
+  filter(p_value < 0.05, term %in% names(label_map)) |>
+  mutate(
+    label = unname(label_map[term]),
+    ci_low = exp(coef - 1.96 * std_err),
+    ci_high = exp(coef + 1.96 * std_err),
+    is_focal = term == "no_internet"
+  ) |>
+  arrange(odds_ratio) |>
+  mutate(label = factor(label, levels = label))
+
+p2 <- ggplot(forest_df, aes(x = odds_ratio, y = label, color = is_focal)) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    color = "#1F2937",
+    linewidth = 0.8
+  ) +
+  geom_errorbar(
+    aes(xmin = ci_low, xmax = ci_high),
+    width = 0.25,
+    linewidth = 0.9
+  ) +
+  geom_point(aes(size = is_focal)) +
+  scale_x_log10(
+    breaks = c(0.1, 0.3, 0.5, 1, 2, 5),
+    labels = c("0.1", "0.3", "0.5", "1", "2", "5")
+  ) +
+  scale_color_manual(
+    values = c("FALSE" = "#4B5563", "TRUE" = "#DC2626"),
+    guide = "none"
+  ) +
+  scale_size_manual(values = c("FALSE" = 3, "TRUE" = 4.5), guide = "none") +
+  labs(
+    title = "Predictors of Qualification Attainment at Age 32",
+    subtitle = sprintf(
+      "Ordinal logistic regression Odds Ratios with 95%% CI (n = %s)",
+      format(nrow(analysis_df), big.mark = ",")
+    ),
+    x = "Odds Ratio (log scale)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+ggsave("rq2_forest.png", p2, width = 9, height = 6.5, dpi = 300, bg = "white")
+
+# 3. MEDIATION PATH DIAGRAM (rq3_mediation.png) ---------------------------
+sobel_p_label <- ifelse(
+  sobel_p < 0.001,
+  "p < 0.001",
+  sprintf("p = %.3f", sobel_p)
+)
+
+boxes <- data.frame(
+  xmin = c(0.4, 3.8, 7.2),
+  xmax = c(2.8, 6.2, 9.6),
+  ymin = c(2.8, 4.9, 2.8),
+  ymax = c(4.2, 6.3, 4.2),
+  x = c(1.6, 5.0, 8.4),
+  y = c(3.5, 5.6, 3.5),
+  label = c(
+    "Digital\nExclusion\n(X)",
+    "Parental\nEducation\n(M)",
+    "Qualification\nLevel\n(Y)"
+  ),
+  fill = c("#FEE2E2", "#FEF3C7", "#DCFCE7")
+)
+
+p3 <- ggplot() +
+  xlim(0, 10) +
+  ylim(0.3, 7.0) +
+  # Summary box at bottom
+  annotate(
+    "rect",
+    xmin = 0.6,
+    xmax = 9.4,
+    ymin = 0.45,
+    ymax = 2.0,
+    fill = "#F9FAFB",
+    color = "#9CA3AF",
+    linewidth = 0.7
+  ) +
+  annotate(
+    "text",
+    x = 5.0,
+    y = 1.62,
+    fontface = "bold",
+    size = 3.8,
+    color = "#1F2937",
+    label = sprintf(
+      "Indirect effect (a x b) = %.2f   |   Sobel z = %.2f, %s",
+      unname(indirect),
+      unname(sobel_z),
+      sobel_p_label
+    )
+  ) +
+  annotate(
+    "text",
+    x = 5.0,
+    y = 1.12,
+    size = 3.6,
+    color = "#1F2937",
+    label = sprintf(
+      "Proportion of total effect mediated through parental education: %.1f%%",
+      unname(prop_mediated)
+    )
+  ) +
+  annotate(
+    "text",
+    x = 5.0,
+    y = 0.68,
+    fontface = "italic",
+    size = 3.3,
+    color = "#374151",
+    label = sprintf(
+      "Partial mediation: %.1f%% of the digital exclusion effect remains as a direct effect",
+      100 - unname(prop_mediated)
+    )
+  ) +
+  # Path arrows
+  annotate(
+    "segment",
+    x = 2.4,
+    y = 4.25,
+    xend = 3.75,
+    yend = 5.35,
+    arrow = arrow(length = grid::unit(0.25, "cm"), type = "closed"),
+    linewidth = 0.9,
+    color = "#1F2937"
+  ) +
+  annotate(
+    "segment",
+    x = 6.25,
+    y = 5.35,
+    xend = 7.6,
+    yend = 4.25,
+    arrow = arrow(length = grid::unit(0.25, "cm"), type = "closed"),
+    linewidth = 0.9,
+    color = "#1F2937"
+  ) +
+  annotate(
+    "segment",
+    x = 2.85,
+    y = 3.5,
+    xend = 7.15,
+    yend = 3.5,
+    arrow = arrow(length = grid::unit(0.25, "cm"), type = "closed"),
+    linewidth = 1.1,
+    color = "#1F2937"
+  ) +
+  # Path labels
+  annotate(
+    "text",
+    x = 2.65,
+    y = 5.05,
+    angle = 33,
+    fontface = "bold",
+    size = 3.8,
+    color = "#B91C1C",
+    label = sprintf("a = %.2f***", unname(a))
+  ) +
+  annotate(
+    "text",
+    x = 7.35,
+    y = 5.05,
+    angle = -33,
+    fontface = "bold",
+    size = 3.8,
+    color = "#15803D",
+    label = sprintf("b = %+.2f***", unname(b))
+  ) +
+  annotate(
+    "text",
+    x = 5.0,
+    y = 3.82,
+    fontface = "bold",
+    size = 4.0,
+    color = "#1F2937",
+    label = sprintf("c' = %.2f***  (direct)", unname(c_dir))
+  ) +
+  annotate(
+    "text",
+    x = 5.0,
+    y = 3.15,
+    fontface = "italic",
+    size = 3.6,
+    color = "#6B7280",
+    label = sprintf("c = %.2f***  (total)", unname(c_tot))
+  ) +
+  # Variable boxes
+  geom_rect(
+    data = boxes,
+    aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = fill),
+    color = "#1F2937",
+    linewidth = 0.9
+  ) +
+  geom_text(
+    data = boxes,
+    aes(x = x, y = y, label = label),
+    fontface = "bold",
+    size = 4.0,
+    color = "#1F2937"
+  ) +
+  scale_fill_identity() +
+  labs(
+    title = "Mediation Analysis: Digital Exclusion -> Parental Education -> Qualification"
+  ) +
+  theme_void(base_size = 12) +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold", size = 13))
+
+ggsave(
+  "rq3_mediation.png",
+  p3,
+  width = 9,
+  height = 5.5,
+  dpi = 300,
+  bg = "white"
+)
+```
+```{r fig1, fig.cap="Figure 1: Bubble Scatter", fig.align="center"}
+print(p1)
+```
+
+```{r fig2, fig.cap="Figure 2: Forest Plot", fig.align="center"}
+print(p2)
+```
+```{r fig3, fig.cap="Figure 3: Mediation Path Diagram", fig.align="center"}
+print(p3)
+```
+
+### Findings
+**RQ1**
+Digital exclusion varied across England, from 11.6% in the East of England to 23.2% in Yorkshire and the Humber. However, regional exclusion did not correlate with regional mean qualifications (r = 0.014, p = 0.972). London exemplifies this ecological fallacy, with a high digital exclusion rate (22.1%) but also the highest mean qualification level (5.2). This suggests that regional digital exclusion does not necessarily predict regional qualification attainment.
+
+**RQ2**
+Three 5-fold cross-validated models were estimated on n = 3,171 complete cases (15.6% digitally excluded). Due to class imbalance, Logistic Regression and Elastic Net achieved high accuracy (0.843) but low recall (0.151 and 0.052). Using balanced class weights, Random Forest best identified excluded individuals (recall = 0.673, accuracy = 0.721) while Logistic Regression and Elastic Net provided interpretability. Across all models, parenntal education (OR = 0.567, p < 0.001; 43.% lower odds per unit) and childhood deprivation (OR = 1.625, p < 0.001) were the dominant predictors of digital exclusion. Ethnicity and routine/semi-routine social class were also significant predictors, while region was not, nor was household income, or adult deprivation. This suggests that digital exclusion is primarily driven by structural factors rather than regional or household-level factors.
+
+**RQ3**
+A @baron_moderatormediator_1986 mediation analysis showed that adolescent digital exlcusion signifcanlty reduced qualification attainment at age 25 (C = -1.206, p < 0.001). Parental education partially mediated this relationship (indirect = -0.389, Sobel z = -11.52, p < 0.001), accounting for 32.2% of the total effect. This indicates that while parental education is a significant mediator, digital exclusion has a direct negative impact on qualification attainment that is not fully explained by parental education. This confirms digital exlcusion indepedently affects qualication attainment beyond family background.
+
+## References
+
+::: {#refs}
+:::
